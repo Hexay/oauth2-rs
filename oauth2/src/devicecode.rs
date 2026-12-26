@@ -268,7 +268,8 @@ where
     }
 
     /// Sets the upper limit of the sleep interval to use for polling the token endpoint when the
-    /// HTTP client returns an error (e.g., in case of connection timeout).
+    /// HTTP client returns an error (e.g., in case of connection timeout). It never makes the
+    /// interval shorter than it already is.
     pub fn set_max_backoff_interval(mut self, interval: Duration) -> Self {
         self.max_backoff_interval = Some(interval);
         self
@@ -407,7 +408,8 @@ where
                     current_interval.checked_mul(2).unwrap_or(current_interval),
                     self.max_backoff_interval
                         .unwrap_or(DEFAULT_MAX_BACKOFF_INTERVAL),
-                );
+                )
+                .max(current_interval);
                 return DeviceAccessTokenPollResult::ContinueWithNewPollInterval(new_interval);
             }
         };
@@ -709,11 +711,11 @@ where
 mod tests {
     use crate::basic::BasicTokenType;
     use crate::devicecode::default_devicecode_interval;
-    use crate::tests::{mock_http_client, mock_http_client_success_fail, new_client};
+    use crate::tests::{mock_http_client, mock_http_client_success_fail, new_client, FakeError};
     use crate::{
         DeviceAuthorizationResponse, DeviceAuthorizationUrl, DeviceCodeErrorResponse,
-        DeviceCodeErrorResponseType, EmptyExtraDeviceAuthorizationFields, RequestTokenError, Scope,
-        StandardDeviceAuthorizationResponse, TokenResponse,
+        DeviceCodeErrorResponseType, EmptyExtraDeviceAuthorizationFields, HttpRequest,
+        RequestTokenError, Scope, StandardDeviceAuthorizationResponse, TokenResponse,
     };
 
     use chrono::{DateTime, Utc};
@@ -904,6 +906,44 @@ mod tests {
         );
         assert_eq!(None, token.expires_in());
         assert!(token.refresh_token().is_none());
+    }
+
+    #[test]
+    fn test_device_token_connection_error_keeps_long_interval() {
+        let details: StandardDeviceAuthorizationResponse = serde_json::from_str(
+            r#"{
+                "device_code": "12345",
+                "verification_uri": "https://verify/here",
+                "user_code": "abcde",
+                "expires_in": 3600,
+                "interval": 30
+            }"#,
+        )
+        .unwrap();
+
+        let requests = std::cell::Cell::new(0);
+        let http_client = |_: HttpRequest| {
+            requests.set(requests.get() + 1);
+            if requests.get() < 3 {
+                return Err(FakeError::Err);
+            }
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(br#"{"access_token": "12/34", "token_type": "bearer"}"#.to_vec())
+                .unwrap())
+        };
+        let sleeps = std::cell::RefCell::new(Vec::new());
+
+        new_client()
+            .exchange_device_access_token(&details)
+            .set_time_fn(mock_time_fn())
+            .request(
+                &http_client,
+                |interval| sleeps.borrow_mut().push(interval),
+                None,
+            )
+            .unwrap();
+        assert_eq!(sleeps.into_inner(), [Duration::from_secs(30); 2]);
     }
 
     struct IncreasingTime {
